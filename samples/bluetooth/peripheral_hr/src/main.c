@@ -7,6 +7,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/*
+ * Minimal reproducer for zephyrproject-rtos/zephyr issue #109217:
+ *   "Bluetooth: nRF54L15 SW-LL peripheral becomes unresponsive after
+ *    ATT_EXCHANGE_MTU_RSP when central is a Windows BLE host"
+ *
+ * This is the stock samples/bluetooth/peripheral_hr with two additions, each
+ * tagged with a "repro #109217" comment:
+ *
+ *   1. A custom GATT service with one BT_GATT_PERM_*_AUTHEN characteristic, so
+ *      the central MUST complete SMP encryption before it can read the value
+ *      or enable notifications. This is what forces the Windows ordering
+ *      (encrypt -> ATT_EXCHANGE_MTU_REQ) that triggers the bug. iOS/Android
+ *      do MTU exchange *before* SMP and are unaffected.
+ *
+ *   2. SMP fixed-passkey auth callbacks + settings_load(), so the device can
+ *      pair with (and restore a bond from) a Windows host. Fixed passkey is
+ *      123456.
+ *
+ * See README.md for build, flash and reproduction steps.
+ */
+
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 
@@ -17,6 +38,10 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/services/bas.h>
 #include <zephyr/bluetooth/services/hrs.h>
+
+#if defined(CONFIG_SETTINGS)
+#include <zephyr/settings/settings.h>
+#endif
 
 static bool hrf_ntf_enabled;
 
@@ -36,6 +61,50 @@ static const struct bt_data sd[] = {
 	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
 };
 #endif /* !CONFIG_BT_EXT_ADV */
+
+/* ---- repro #109217: authenticated GATT service ---------------------------
+ * One characteristic with BT_GATT_PERM_READ_AUTHEN, and a CCC descriptor with
+ * BT_GATT_PERM_WRITE_AUTHEN. Reading the value or subscribing to notifications
+ * (bleak's start_notify writes the CCC) therefore requires an encrypted,
+ * authenticated link -- which forces the central to run SMP before any GATT
+ * access. UUIDs:
+ *   service:        a1b2c3d4-0001-4a5b-8c6d-0123456789ab
+ *   characteristic: a1b2c3d4-0002-4a5b-8c6d-0123456789ab  <-- use in bleak
+ */
+#define REPRO_SVC_UUID \
+	BT_UUID_128_ENCODE(0xa1b2c3d4, 0x0001, 0x4a5b, 0x8c6d, 0x0123456789ab)
+#define REPRO_CHR_UUID \
+	BT_UUID_128_ENCODE(0xa1b2c3d4, 0x0002, 0x4a5b, 0x8c6d, 0x0123456789ab)
+
+static struct bt_uuid_128 repro_svc_uuid = BT_UUID_INIT_128(REPRO_SVC_UUID);
+static struct bt_uuid_128 repro_chr_uuid = BT_UUID_INIT_128(REPRO_CHR_UUID);
+
+static uint8_t repro_value;
+
+static ssize_t read_repro(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			  void *buf, uint16_t len, uint16_t offset)
+{
+	printk("repro: AUTHEN characteristic READ by peer\n");
+	return bt_gatt_attr_read(conn, attr, buf, len, offset,
+				 &repro_value, sizeof(repro_value));
+}
+
+static void repro_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	printk("repro: AUTHEN characteristic CCC changed -> notifications %s\n",
+	       (value == BT_GATT_CCC_NOTIFY) ? "ENABLED" : "disabled");
+}
+
+BT_GATT_SERVICE_DEFINE(repro_svc,
+	BT_GATT_PRIMARY_SERVICE(&repro_svc_uuid),
+	BT_GATT_CHARACTERISTIC(&repro_chr_uuid.uuid,
+			       BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+			       BT_GATT_PERM_READ_AUTHEN,
+			       read_repro, NULL, &repro_value),
+	BT_GATT_CCC(repro_ccc_changed,
+		    BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_AUTHEN),
+);
+/* ---- end repro #109217 service ------------------------------------------ */
 
 enum {
 	STATE_CONNECTED,
@@ -64,9 +133,27 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	(void)atomic_set_bit(state, STATE_DISCONNECTED);
 }
 
+/* repro #109217: log every security-level transition. On the failing Windows
+ * path this prints "level 2" right before the MTU exchange and then the link
+ * goes silent with no further callback for 60 s.
+ */
+static void security_changed(struct bt_conn *conn, bt_security_t level,
+			     enum bt_security_err err)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+	if (err) {
+		printk("repro: security FAILED %s level %u err %d\n", addr, level, err);
+	} else {
+		printk("repro: security changed %s level %u\n", addr, level);
+	}
+}
+
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected = connected,
 	.disconnected = disconnected,
+	.security_changed = security_changed, /* repro #109217 */
 };
 
 static void hrs_ntf_changed(bool enabled)
@@ -81,6 +168,17 @@ static struct bt_hrs_cb hrs_cb = {
 	.ntf_changed = hrs_ntf_changed,
 };
 
+/* repro #109217: display the (fixed) passkey so a Windows "Add device" flow
+ * can complete passkey-entry pairing. Passkey is always 123456.
+ */
+static void auth_passkey_display(struct bt_conn *conn, unsigned int passkey)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+	printk("repro: passkey for %s: %06u\n", addr, passkey);
+}
+
 static void auth_cancel(struct bt_conn *conn)
 {
 	char addr[BT_ADDR_LE_STR_LEN];
@@ -91,6 +189,7 @@ static void auth_cancel(struct bt_conn *conn)
 }
 
 static struct bt_conn_auth_cb auth_cb_display = {
+	.passkey_display = auth_passkey_display, /* repro #109217 */
 	.cancel = auth_cancel,
 };
 
@@ -122,73 +221,6 @@ static void hrs_notify(void)
 	}
 }
 
-#if defined(CONFIG_GPIO)
-/* The devicetree node identifier for the "led0" alias. */
-#define LED0_NODE DT_ALIAS(led0)
-
-#if DT_NODE_HAS_STATUS_OKAY(LED0_NODE)
-#include <zephyr/drivers/gpio.h>
-#define HAS_LED     1
-static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
-#define BLINK_ONOFF K_MSEC(500)
-
-static struct k_work_delayable blink_work;
-static bool                  led_is_on;
-
-static void blink_timeout(struct k_work *work)
-{
-	led_is_on = !led_is_on;
-	gpio_pin_set(led.port, led.pin, (int)led_is_on);
-
-	k_work_schedule(&blink_work, BLINK_ONOFF);
-}
-
-static int blink_setup(void)
-{
-	int err;
-
-	printk("Checking LED device...");
-	if (!gpio_is_ready_dt(&led)) {
-		printk("failed.\n");
-		return -EIO;
-	}
-	printk("done.\n");
-
-	printk("Configuring GPIO pin...");
-	err = gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);
-	if (err) {
-		printk("failed.\n");
-		return -EIO;
-	}
-	printk("done.\n");
-
-	k_work_init_delayable(&blink_work, blink_timeout);
-
-	return 0;
-}
-
-static void blink_start(void)
-{
-	printk("Start blinking LED...\n");
-	led_is_on = false;
-	gpio_pin_set(led.port, led.pin, (int)led_is_on);
-	k_work_schedule(&blink_work, BLINK_ONOFF);
-}
-
-static void blink_stop(void)
-{
-	struct k_work_sync work_sync;
-
-	printk("Stop blinking LED.\n");
-	k_work_cancel_delayable_sync(&blink_work, &work_sync);
-
-	/* Keep LED on */
-	led_is_on = true;
-	gpio_pin_set(led.port, led.pin, (int)led_is_on);
-}
-#endif /* LED0_NODE */
-#endif /* CONFIG_GPIO */
-
 int main(void)
 {
 	int err;
@@ -201,7 +233,22 @@ int main(void)
 
 	printk("Bluetooth initialized\n");
 
+#if defined(CONFIG_SETTINGS)
+	/* repro #109217: restore a previously stored Windows-host bond. */
+	settings_load();
+#endif
+
 	bt_conn_auth_cb_register(&auth_cb_display);
+
+#if defined(CONFIG_BT_FIXED_PASSKEY)
+	/* repro #109217: advertise a known, fixed passkey (123456). */
+	err = bt_passkey_set(123456);
+	if (err) {
+		printk("repro: bt_passkey_set failed (err %d)\n", err);
+	} else {
+		printk("repro: fixed passkey set to 123456\n");
+	}
+#endif
 
 	bt_hrs_cb_register(&hrs_cb);
 
@@ -256,15 +303,6 @@ int main(void)
 
 	printk("Advertising successfully started\n");
 
-#if defined(HAS_LED)
-	err = blink_setup();
-	if (err) {
-		return 0;
-	}
-
-	blink_start();
-#endif /* HAS_LED */
-
 	/* Implement notification. */
 	while (1) {
 		k_sleep(K_SECONDS(1));
@@ -277,10 +315,6 @@ int main(void)
 
 		if (atomic_test_and_clear_bit(state, STATE_CONNECTED)) {
 			/* Connected callback executed */
-
-#if defined(HAS_LED)
-			blink_stop();
-#endif /* HAS_LED */
 		} else if (atomic_test_and_clear_bit(state, STATE_DISCONNECTED)) {
 #if !defined(CONFIG_BT_EXT_ADV)
 			printk("Starting Legacy Advertising (connectable and scannable)\n");
@@ -299,10 +333,6 @@ int main(void)
 				return 0;
 			}
 #endif /* CONFIG_BT_EXT_ADV */
-
-#if defined(HAS_LED)
-			blink_start();
-#endif /* HAS_LED */
 		}
 	}
 
